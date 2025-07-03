@@ -48,7 +48,7 @@
   ## Compilation
 
   Copy tiny_webp.h into your project, then #define twp_IMPLEMENTATION in exactly one C/C++ file
-  that #includes this file. For example:
+  that #includes tiny_webp.h. For example:
 
     #include <stdio.h>
     #include <stdlib.h>
@@ -140,7 +140,7 @@
 
   Simply #define any of these. twp_STATIC needs to be seen by the header and the implementation.
   For all the others, only the implementation needs to see the #define. I recommend just putting
-  them at the top of this file.
+  them at the top of tiny_webp.h.
 
   * twp_STATIC: Define extern function to be static instead.
   * twp_NO_SIMD: Disable all SIMD optimizations.

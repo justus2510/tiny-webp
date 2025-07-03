@@ -46,7 +46,7 @@ if (data) {
 ```
 
 ## Compilation
-Copy tiny_webp.h into your project, then `#define twp_IMPLEMENTATION` in exactly one C/C++ file that #includes this file. For example:
+Copy tiny_webp.h into your project, then `#define twp_IMPLEMENTATION` in exactly one C/C++ file that #includes tiny_webp.h. For example:
 ```c
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,7 +145,7 @@ int twp_get_info_from_memory(void *data, int data_len,
 The same as `twp_get_info()`, except it reads from memory instead.
 
 ## Compile Time Options
-Simply `#define` any of these. `twp_STATIC` needs to be seen by the header and the implementation. For all the others, only the implementation needs to see the `#define`. I recommend just putting them at the top of this file.
+Simply `#define` any of these. `twp_STATIC` needs to be seen by the header and the implementation. For all the others, only the implementation needs to see the `#define`. I recommend just putting them at the top of tiny_webp.h.
 
 - `twp_STATIC`: Define extern function to be static instead.
 - `twp_NO_SIMD`: Disable all SIMD optimizations.
