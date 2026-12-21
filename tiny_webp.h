@@ -149,6 +149,26 @@
   * twp_SIGNED_RIGHT_SHIFT_FIX: This library heavily relies on right-shifting negative integers to
   compile to arithmetic shifts. Enable this option if your compiler does not guarantee this (which
   is unlikely, all major compilers do).
+  * twp_NOFILEIO: Disable the file reading options. Only work from memory.
+  * twp_CTX: Enable use of a context structure to redirect all allocations (see below).
+
+  ## Context option
+
+  If twp_CTX is enabled, then all the above functions are modified so that they gain a new
+  initial parameter, "twp_ctx *ctx". twp_ctx is a structure as follows:
+
+  typedef struct twp_ctx
+  {
+    void *(*malloc)(void *, size_t);
+    void *(*realloc)(void *, void *, size_t);
+    void (*free)(void *, void *);
+    void *arg;
+  } twp_ctx;
+
+  The pointer supplied should be NULL, or a pointer to such a populated structure, in
+  which case all allocations or frees will redirect to the given function pointers,
+  passing ctx->arg as their first parameter. This enables libraries to safely use
+  tiny-webp with any custom allocator they want.
 
   ## Current Limitations
 
@@ -223,6 +243,21 @@
     #endif
 #endif
 
+#ifdef twp_CTX
+typedef struct twp_ctx
+{
+    void *(*malloc)(void *, size_t);
+    void *(*realloc)(void *, void *, size_t);
+    void (*free)(void *, void *);
+    void *arg;
+} twp_ctx;
+#define TWPCTXPARAM twp_ctx *ctx, 
+#define TWPCTX ctx,
+#else
+#define TWPCTXPARAM
+#define TWPCTX
+#endif
+
 typedef int twp_flags;
 #define twp_FLAG_SKIP_LOOP_FILTER (1 << 0)
 
@@ -233,21 +268,23 @@ typedef enum {
     twp_FORMAT_YUVA
 } twp_format;
 
-twp__STORAGE unsigned char *twp_read(const char *file_path, int *width, int *height,
-                                     twp_format format, twp_flags flags);
-
-twp__STORAGE unsigned char *twp_read_from_memory(void *data, int data_len, int *width,
+twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM void *data, int data_len, int *width,
                                     int *height, twp_format format, twp_flags flags);
 
 twp__STORAGE void twp_unpack_yuv(unsigned char *ptr, int width, int height,
                     unsigned char **y, unsigned char **u, unsigned char **v, unsigned char **a,
                     int *luma_stride, int *chroma_stride, int *alpha_stride);
 
-twp__STORAGE int twp_get_info(const char *file_path, int *width, int *height,
-                              int *lossless, int *alpha);
-
 twp__STORAGE int twp_get_info_from_memory(void *data, int data_len, int *width,
                                           int *height, int *lossless, int *alpha);
+
+#ifndef twp_NOFILEIO
+twp__STORAGE unsigned char *twp_read(TWPCTXPARAM const char *file_path, int *width, int *height,
+                                     twp_format format, twp_flags flags);
+
+twp__STORAGE int twp_get_info(const char *file_path, int *width, int *height,
+                              int *lossless, int *alpha);
+#endif
 
 #endif
 
@@ -289,7 +326,9 @@ twp__STORAGE int twp_get_info_from_memory(void *data, int data_len, int *width,
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef twp_NOFILEIO
 #include <stdio.h>
+#endif
 #ifdef twp__SSE2
 #include <emmintrin.h>
 #endif
@@ -446,6 +485,34 @@ twp__INLINE static int twp__sra(int x, int n)
 #endif
 }
 
+static void *twp_malloc(TWPCTXPARAM size_t size)
+{
+#ifdef twp_CTX
+    if (ctx && ctx->malloc)
+        return ctx->malloc(ctx->arg, size);
+#endif
+    return malloc(size);
+}
+
+static void *twp_realloc(TWPCTXPARAM void *ptr, size_t size)
+{
+#ifdef twp_CTX
+    if (ctx && ctx->realloc)
+        return ctx->realloc(ctx->arg, ptr, size);
+#endif
+    return realloc(ptr, size);
+}
+
+static void twp_free(TWPCTXPARAM void *ptr)
+{
+#ifdef twp_CTX
+    if (ctx && ctx->free)
+        ctx->free(ctx->arg, ptr);
+    else
+#endif
+    free(ptr);
+}
+
 static int twp__check_fourcc(unsigned char *fourcc, const char *want)
 {
     for (int i = 0; i < 4; ++i) {
@@ -529,15 +596,17 @@ twp__INLINE static int twp__read_bits(twp__bit_reader *reader, int n)
     return result;
 }
 
-static uint16_t *twp__allocate_huffman_entries(int count)
+static uint16_t *twp__allocate_huffman_entries(TWPCTXPARAM int count)
 {
-    uint16_t *entries = (uint16_t *)malloc(count * sizeof(*entries));
+    uint16_t *entries = (uint16_t *)twp_malloc(TWPCTX count * sizeof(*entries));
+    if(entries == NULL)
+        return NULL;
     for (int i = 0; i < count; ++i)
         entries[i] = twp__INVALID_HUFFMAN_SYMBOL_MASK;
     return entries;
 }
 
-static void twp__construct_simple_huffman_table(int a, int b, twp__huffman_table *table)
+static int twp__construct_simple_huffman_table(TWPCTXPARAM int a, int b, twp__huffman_table *table)
 {
     // this is needed for simple huffman codes because in that case the symbols not implicit
     // in the order of the code length array, as is assumed in construct_huffman_table().
@@ -557,26 +626,31 @@ static void twp__construct_simple_huffman_table(int a, int b, twp__huffman_table
 
     if (b == -1) {
         table->max_code_length = 0;
-        table->entries = twp__allocate_huffman_entries(1);
+        table->entries = twp__allocate_huffman_entries(TWPCTX 1);
+        if (table->entries == NULL)
+            return 0;
         table->entries[0] = (uint16_t)(a << 4);
     } else {
         table->max_code_length = 1;
-        table->entries = twp__allocate_huffman_entries(2);
+        table->entries = twp__allocate_huffman_entries(TWPCTX 2);
+        if (table->entries == NULL)
+            return 0;
         table->entries[0] = (uint16_t)(1 | (a << 4));
         table->entries[1] = (uint16_t)(1 | (b << 4));
     }
+    return 1;
 }
 
-static void twp__free_huffman_table(twp__huffman_table *table)
+static void twp__free_huffman_table(TWPCTXPARAM twp__huffman_table *table)
 {
     for (int i = 0; i < table->num_subtables; ++i)
-        twp__free_huffman_table(table->subtables + i);
-    free(table->subtables);
-    free(table->entries);
+        twp__free_huffman_table(TWPCTX table->subtables + i);
+    twp_free(TWPCTX table->subtables);
+    twp_free(TWPCTX table->entries);
     memset(table, 0, sizeof(*table));
 }
 
-static int twp__insert_huffman_table_entry(twp__huffman_table *table, int code, int code_length,
+static int twp__insert_huffman_table_entry(TWPCTXPARAM twp__huffman_table *table, int code, int code_length,
                                            int symbol, int max_subtable_code_length)
 {
     if (code_length <= table->max_code_length) {
@@ -610,22 +684,26 @@ static int twp__insert_huffman_table_entry(twp__huffman_table *table, int code, 
             twp__assert(table->num_subtables < (1 << twp__HUFFMAN_SPLIT));
             if (table->num_subtables >= table->max_subtables) {
                 table->max_subtables = table->max_subtables ? table->max_subtables*2 : 4;
-                table->subtables = (twp__huffman_table *)realloc(table->subtables, table->max_subtables * sizeof(twp__huffman_table));
+                table->subtables = (twp__huffman_table *)twp_realloc(TWPCTX table->subtables, table->max_subtables * sizeof(twp__huffman_table));
+                if (table->subtables == NULL)
+                    return 0;
             }
 
             int subtable_idx = table->num_subtables++;
             sub = table->subtables + subtable_idx;
             memset(sub, 0, sizeof(*sub));
             sub->max_code_length = max_subtable_code_length;
-            sub->entries = twp__allocate_huffman_entries(1 << max_subtable_code_length);
+            sub->entries = twp__allocate_huffman_entries(TWPCTX 1 << max_subtable_code_length);
+            if (sub->entries == NULL)
+                return 0;
             table->entries[code_first_part] = (uint16_t)((subtable_idx << 4) | 0xF);
         }
 
-        return twp__insert_huffman_table_entry(sub, code >> twp__HUFFMAN_SPLIT, code_length - twp__HUFFMAN_SPLIT, symbol, 0);
+        return twp__insert_huffman_table_entry(TWPCTX sub, code >> twp__HUFFMAN_SPLIT, code_length - twp__HUFFMAN_SPLIT, symbol, 0);
     }
 }
 
-static int twp__construct_huffman_table(int *code_lengths, int num_code_lengths, twp__huffman_table *table)
+static int twp__construct_huffman_table(TWPCTXPARAM int *code_lengths, int num_code_lengths, twp__huffman_table *table)
 {
     if (num_code_lengths <= 0)
         return 0;
@@ -645,8 +723,7 @@ static int twp__construct_huffman_table(int *code_lengths, int num_code_lengths,
     if ((max_code_length == 1) && (code_length_histogram[1] == 1)) {
         // special case when we have only one entry in the huffman table
         twp__assert(nz_sym != -1);
-        twp__construct_simple_huffman_table(nz_sym, -1, table);
-        return 1;
+        return twp__construct_simple_huffman_table(TWPCTX nz_sym, -1, table);
     }
 
     if (max_code_length > twp__MAX_VP8L_HUFFMAN_CODE_LENGTH)
@@ -663,7 +740,9 @@ static int twp__construct_huffman_table(int *code_lengths, int num_code_lengths,
     }
 
     table->max_code_length = max_main_table_code_length;
-    table->entries = twp__allocate_huffman_entries(1 << max_main_table_code_length);
+    table->entries = twp__allocate_huffman_entries(TWPCTX 1 << max_main_table_code_length);
+    if (table->entries == NULL)
+        return 0;
     table->num_subtables = 0;
     table->max_subtables = 0;
     table->subtables = NULL;
@@ -688,8 +767,8 @@ static int twp__construct_huffman_table(int *code_lengths, int num_code_lengths,
             reversed_code |= bit << (code_length - j - 1);
         }
 
-        if (!twp__insert_huffman_table_entry(table, reversed_code, code_length, symbol, max_subtable_code_length)) {
-            twp__free_huffman_table(table);
+        if (!twp__insert_huffman_table_entry(TWPCTX table, reversed_code, code_length, symbol, max_subtable_code_length)) {
+            twp__free_huffman_table(TWPCTX table);
             return 0;
         }
 
@@ -763,7 +842,7 @@ twp__INLINE static int twp__decode_lz77(twp__bit_reader *reader, int code)
     }
 }
 
-static int twp__read_prefix_code(twp__bit_reader *reader, int color_cache_size, int group_idx, twp__huffman_table *result)
+static int twp__read_prefix_code(TWPCTXPARAM twp__bit_reader *reader, int color_cache_size, int group_idx, twp__huffman_table *result)
 {
     int is_simple = twp__read_bits(reader, 1);
     if (is_simple == -1) return 0;
@@ -784,8 +863,7 @@ static int twp__read_prefix_code(twp__bit_reader *reader, int color_cache_size, 
             if (sym1 == -1) return 0;
         }
 
-        twp__construct_simple_huffman_table(sym0, sym1, result);
-        return 1;
+        return twp__construct_simple_huffman_table(TWPCTX sym0, sym1, result);
     } else {
         // the huffman code lengths themselves are huffman coded
 
@@ -850,7 +928,7 @@ static int twp__read_prefix_code(twp__bit_reader *reader, int color_cache_size, 
         }
 
         twp__huffman_table code_lengths_ht;
-        if (!twp__construct_huffman_table(code_length_code_lengths, NUM_CODE_LENGTH_CODE_LENGTHS, &code_lengths_ht))
+        if (!twp__construct_huffman_table(TWPCTX code_length_code_lengths, NUM_CODE_LENGTH_CODE_LENGTHS, &code_lengths_ht))
             return 0;
 
         int ok = 0;
@@ -900,31 +978,31 @@ static int twp__read_prefix_code(twp__bit_reader *reader, int color_cache_size, 
         if (num_code_length_symbols_to_decode != 0 && num_code_length_symbols_to_decode != -1)
             goto end;
 
-        if (!twp__construct_huffman_table(code_lengths, num_code_length_symbols, result))
+        if (!twp__construct_huffman_table(TWPCTX code_lengths, num_code_length_symbols, result))
             goto end;
 
         ok = 1;
 
 end:
-        free(code_lengths);
-        twp__free_huffman_table(&code_lengths_ht);
+        twp_free(TWPCTX code_lengths);
+        twp__free_huffman_table(TWPCTX &code_lengths_ht);
         return ok;
     }
 }
 
-static int twp__read_prefix_code_group(twp__bit_reader *reader, int color_cache_size, twp__prefix_code_group *result)
+static int twp__read_prefix_code_group(TWPCTXPARAM twp__bit_reader *reader, int color_cache_size, twp__prefix_code_group *result)
 {
     for (int i = 0; i < 5; ++i) {
-        if (!twp__read_prefix_code(reader, color_cache_size, i, result->arr + i)) {
+        if (!twp__read_prefix_code(TWPCTX reader, color_cache_size, i, result->arr + i)) {
             for (int j = 0; j < i; ++j)
-                twp__free_huffman_table(result->arr + j);
+                twp__free_huffman_table(TWPCTX result->arr + j);
             return 0;
         }
     }
     return 1;
 }
 
-static twp__rgba8 *twp__read_coded_image(twp__bit_reader *reader, int width, int height, int main)
+static twp__rgba8 *twp__read_coded_image(TWPCTXPARAM twp__bit_reader *reader, int width, int height, int main)
 {
     twp__rgba8 *result = NULL;
     twp__color_cache color_cache;
@@ -957,7 +1035,7 @@ static twp__rgba8 *twp__read_coded_image(twp__bit_reader *reader, int width, int
 
             meta_prefix.width = twp__div_round_up(width, 1 << meta_prefix.pow2);
             meta_prefix.height = twp__div_round_up(height, 1 << meta_prefix.pow2);
-            meta_prefix.img = twp__read_coded_image(reader, meta_prefix.width, meta_prefix.height, 0);
+            meta_prefix.img = twp__read_coded_image(TWPCTX reader, meta_prefix.width, meta_prefix.height, 0);
             if (!meta_prefix.img) goto err;
         }
     }
@@ -972,13 +1050,17 @@ static twp__rgba8 *twp__read_coded_image(twp__bit_reader *reader, int width, int
     }
     ++num_prefix_code_groups;
 
-    prefix_code_groups = (twp__prefix_code_group *)malloc(num_prefix_code_groups * sizeof(twp__prefix_code_group));
+    prefix_code_groups = (twp__prefix_code_group *)twp_malloc(TWPCTX num_prefix_code_groups * sizeof(twp__prefix_code_group));
+    if (prefix_code_groups == NULL)
+        goto err;
     for (int i = 0; i < num_prefix_code_groups; ++i) {
-        if (!twp__read_prefix_code_group(reader, color_cache.size, prefix_code_groups + i))
+        if (!twp__read_prefix_code_group(TWPCTX reader, color_cache.size, prefix_code_groups + i))
             goto err;
     }
 
-    result = (twp__rgba8 *)malloc(num_pix * 4);
+    result = (twp__rgba8 *)twp_malloc(TWPCTX num_pix * 4);
+    if (result == NULL)
+        goto err;
     for (int i = 0; i < num_pix;) {
         int x = i % width;
         int y = i / width;
@@ -1064,22 +1146,22 @@ static twp__rgba8 *twp__read_coded_image(twp__bit_reader *reader, int width, int
     goto end;
 
 err:
-    free(result);
+    twp_free(TWPCTX result);
     result = NULL;
 
 end:
-    free(color_cache.cache);
-    free(meta_prefix.img);
+    twp_free(TWPCTX color_cache.cache);
+    twp_free(TWPCTX meta_prefix.img);
     for (int i = 0; i < num_prefix_code_groups; ++i) {
         for (int j = 0; j < 5; ++j) {
-            twp__free_huffman_table(&prefix_code_groups[i].arr[j]);
+            twp__free_huffman_table(TWPCTX &prefix_code_groups[i].arr[j]);
         }
     }
-    free(prefix_code_groups);
+    twp_free(TWPCTX prefix_code_groups);
     return result;
 }
 
-static void twp__free_transforms(twp__transform *tfs, int count)
+static void twp__free_transforms(TWPCTXPARAM twp__transform *tfs, int count)
 {
     for (int i = 0; i < count; ++i) {
         twp__transform *tf = tfs + i;
@@ -1087,7 +1169,7 @@ static void twp__free_transforms(twp__transform *tfs, int count)
         switch (tf->type) {
             case twp__TRANSFORM_PREDICTOR:
             case twp__TRANSFORM_COLOR: {
-                free(tf->pred_col.img);
+                twp_free(TWPCTX tf->pred_col.img);
             } break;
 
             case twp__TRANSFORM_SUBTRACT_GREEN: {
@@ -1095,7 +1177,7 @@ static void twp__free_transforms(twp__transform *tfs, int count)
             } break;
 
             case twp__TRANSFORM_COLOR_INDEXING: {
-                free(tf->color_idxing.color_table);
+                twp_free(TWPCTX tf->color_idxing.color_table);
             } break;
 
             default: {
@@ -1107,7 +1189,7 @@ static void twp__free_transforms(twp__transform *tfs, int count)
     }
 }
 
-static int twp__read_transform(twp__bit_reader *reader, twp__transform *tf, int *img_width,
+static int twp__read_transform(TWPCTXPARAM twp__bit_reader *reader, twp__transform *tf, int *img_width,
                                int img_height, int *already_seen, int *finished)
 {
     *finished = 0;
@@ -1132,7 +1214,7 @@ static int twp__read_transform(twp__bit_reader *reader, twp__transform *tf, int 
             if (tf->pred_col.pow2 == 1) return 0;
             tf->pred_col.width = twp__div_round_up(*img_width, 1 << tf->pred_col.pow2);
             tf->pred_col.height = twp__div_round_up(img_height, 1 << tf->pred_col.pow2);
-            tf->pred_col.img = twp__read_coded_image(reader, tf->pred_col.width, tf->pred_col.height, 0);
+            tf->pred_col.img = twp__read_coded_image(TWPCTX reader, tf->pred_col.width, tf->pred_col.height, 0);
             if (!tf->pred_col.img) return 0;
         } break;
 
@@ -1150,7 +1232,7 @@ static int twp__read_transform(twp__bit_reader *reader, twp__transform *tf, int 
             else if (tf->color_idxing.color_table_size <= 16) tf->color_idxing.width_divider = 1 << 1;
             else tf->color_idxing.width_divider = 1;
 
-            tf->color_idxing.color_table = twp__read_coded_image(reader, tf->color_idxing.color_table_size, 1, 0);
+            tf->color_idxing.color_table = twp__read_coded_image(TWPCTX reader, tf->color_idxing.color_table_size, 1, 0);
             if (!tf->color_idxing.color_table) return 0;
 
             // the color table is delta coded
@@ -1174,14 +1256,14 @@ static int twp__read_transform(twp__bit_reader *reader, twp__transform *tf, int 
     return 1;
 }
 
-static int twp__read_transforms(twp__bit_reader *reader, twp__transform *tfs, int img_width, int img_height)
+static int twp__read_transforms(TWPCTXPARAM twp__bit_reader *reader, twp__transform *tfs, int img_width, int img_height)
 {
     int count = 0;
     int already_seen[twp__TRANSFORM_COUNT] = {0};
     int finished = 0;
     while (!finished) {
-        if (count >= 4 || !twp__read_transform(reader, tfs + count, &img_width, img_height, already_seen, &finished)) {
-            twp__free_transforms(tfs, count);
+        if (count >= 4 || !twp__read_transform(TWPCTX reader, tfs + count, &img_width, img_height, already_seen, &finished)) {
+            twp__free_transforms(TWPCTX tfs, count);
             return -1;
         }
         if (!finished)
@@ -1207,7 +1289,7 @@ twp__INLINE static int twp__color_transform_delta(int t, int c)
     return (int8_t)((t * c) >> 5);
 }
 
-static twp__rgba8 *twp__reverse_transform(twp__rgba8 *img, int width, int height, twp__transform *tf)
+static twp__rgba8 *twp__reverse_transform(TWPCTXPARAM twp__rgba8 *img, int width, int height, twp__transform *tf)
 {
     switch (tf->type) {
         case twp__TRANSFORM_PREDICTOR: {
@@ -1231,7 +1313,7 @@ static twp__rgba8 *twp__reverse_transform(twp__rgba8 *img, int width, int height
                         int subimg_i = (y >> tf->pred_col.pow2)*tf->pred_col.width + (x >> tf->pred_col.pow2);
                         int pred_mode = tf->pred_col.img[subimg_i].g;
                         if (pred_mode >= 14) {
-                            free(img);
+                            twp_free(TWPCTX img);
                             return NULL;
                         }
 
@@ -1362,7 +1444,9 @@ static twp__rgba8 *twp__reverse_transform(twp__rgba8 *img, int width, int height
 
                 int bits_per_idx = 8 / tf->color_idxing.width_divider;
                 int idx_bit_mask = (1 << bits_per_idx) - 1;
-                twp__rgba8 *new_img = (twp__rgba8 *)malloc(tf->color_idxing.orig_width * height * 4);
+                twp__rgba8 *new_img = (twp__rgba8 *)twp_malloc(TWPCTX tf->color_idxing.orig_width * height * 4);
+                if (new_img == NULL)
+                    return NULL;
 
                 for (int y = 0; y < height; ++y) {
                     for (int x = 0; x < tf->color_idxing.orig_width; ++x) {
@@ -1375,7 +1459,7 @@ static twp__rgba8 *twp__reverse_transform(twp__rgba8 *img, int width, int height
                     }
                 }
 
-                free(img);
+                twp_free(TWPCTX img);
                 return new_img;
             }
         } break;
@@ -1405,7 +1489,7 @@ static int twp__read_vp8l_header(twp__bit_reader *reader, int *width, int *heigh
     return 1;
 }
 
-static unsigned char *twp__read_vp8l(void *data, int data_len, int *width, int *height, twp_format format, int is_vp8_alpha)
+static unsigned char *twp__read_vp8l(TWPCTXPARAM void *data, int data_len, int *width, int *height, twp_format format, int is_vp8_alpha)
 {
     if (format == twp_FORMAT_YUV || format == twp_FORMAT_YUVA)
         return NULL;
@@ -1419,7 +1503,7 @@ static unsigned char *twp__read_vp8l(void *data, int data_len, int *width, int *
         return NULL;
 
     twp__transform transforms[twp__TRANSFORM_COUNT];
-    int num_transforms = twp__read_transforms(&reader, transforms, *width, *height);
+    int num_transforms = twp__read_transforms(TWPCTX &reader, transforms, *width, *height);
     if (num_transforms == -1) return NULL;
 
     // check if we have a color indexing transform; is so, we need to use its subsampled width
@@ -1433,7 +1517,7 @@ static unsigned char *twp__read_vp8l(void *data, int data_len, int *width, int *
         }
     }
 
-    twp__rgba8 *img = twp__read_coded_image(&reader, divided_width, *height, 1);
+    twp__rgba8 *img = twp__read_coded_image(TWPCTX &reader, divided_width, *height, 1);
 
     int got_citf = 0;
     for (int i = num_transforms - 1; img && i >= 0; --i) { // this gets skipped if twp__read_coded_image returned NULL
@@ -1442,7 +1526,7 @@ static unsigned char *twp__read_vp8l(void *data, int data_len, int *width, int *
         twp__transform *tf = transforms + i;
 
         int width_to_use = got_citf ? *width : divided_width;
-        img = twp__reverse_transform(img, width_to_use, *height, tf);
+        img = twp__reverse_transform(TWPCTX img, width_to_use, *height, tf);
         if (!img) break;
 
         if (tf->type == twp__TRANSFORM_COLOR_INDEXING) {
@@ -1450,17 +1534,19 @@ static unsigned char *twp__read_vp8l(void *data, int data_len, int *width, int *
             got_citf = 1;
         }
     }
-    twp__free_transforms(transforms, num_transforms);
+    twp__free_transforms(TWPCTX transforms, num_transforms);
 
     if (img && format == twp_FORMAT_RGB) {
-        unsigned char *rgb = (unsigned char *)malloc(*width * *height * 3);
+        unsigned char *rgb = (unsigned char *)twp_malloc(TWPCTX *width * *height * 3);
         unsigned char *ptr = rgb;
+        if (rgb == NULL)
+            return NULL;
         for (int i = 0; i < *width * *height; ++i) {
             *ptr++ = img[i].r;
             *ptr++ = img[i].g;
             *ptr++ = img[i].b;
         }
-        free(img);
+        twp_free(TWPCTX img);
         return rgb;
     } else {
         return (unsigned char *)img;
@@ -3204,14 +3290,17 @@ twp__INLINE static int twp__calc_mb_offset(int x, int y, int stride, int chroma)
     return mb_offset;
 }
 
-static int twp__read_yuv_data(twp__vp8_data *data, twp_format format)
+static int twp__read_yuv_data(TWPCTXPARAM twp__vp8_data *data, twp_format format)
 {
     int y_bufsize = data->luma_stride * (data->luma_height+1);
     int uv_bufsize = data->chroma_stride * (data->chroma_height+1);
     int a_bufsize = (format == twp_FORMAT_YUVA) ? (data->width * data->height) : 0;
-    data->plane_y = (uint8_t *)malloc(y_bufsize + uv_bufsize*2 + a_bufsize);
+    data->plane_y = (uint8_t *)twp_malloc(TWPCTX y_bufsize + uv_bufsize*2 + a_bufsize);
     data->plane_u = data->plane_y + y_bufsize;
     data->plane_v = data->plane_u + uv_bufsize;
+
+    if (data->plane_y == NULL)
+        return 0;
 
     // the spec does not say what the the value of the top left out of bounds value should be.. but it's 127
     // https://codec-devel.webmproject.narkive.com/RBobMxzF/out-of-bound-value-of-p
@@ -3355,7 +3444,7 @@ static int twp__read_yuv_data(twp__vp8_data *data, twp_format format)
             curr_partition_idx = 0;
     }
 
-    free(nz_above_alloc);
+    twp_free(TWPCTX nz_above_alloc);
 
     for (int i = 0; i < data->num_dct_partitions; ++i) {
         if (data->dct_partitions[i].dec.err)
@@ -4279,7 +4368,7 @@ static void twp__do_loop_filtering(twp__vp8_data *data)
     }
 }
 
-static uint8_t *twp_yuv_to_rgb(uint8_t *plane_y, uint8_t *plane_u, uint8_t *plane_v,
+static uint8_t *twp_yuv_to_rgb(TWPCTXPARAM uint8_t *plane_y, uint8_t *plane_u, uint8_t *plane_v,
             int img_width, int img_height, int luma_stride, int chroma_stride, int rgba)
 {
     // https://en.wikipedia.org/wiki/YCbCr#ITU-R_BT.601_conversion
@@ -4290,12 +4379,15 @@ static uint8_t *twp_yuv_to_rgb(uint8_t *plane_y, uint8_t *plane_u, uint8_t *plan
     // floating point implementation
 
     int comp = rgba ? 4 : 3;
-    uint8_t *mem = (uint8_t *)malloc(img_width * img_height * comp);
+    uint8_t *mem = (uint8_t *)twp_malloc(TWPCTX img_width * img_height * comp);
 
     uint8_t *src_y = plane_y + luma_stride + 1;
     uint8_t *src_u = plane_u + chroma_stride + 1;
     uint8_t *src_v = plane_v + chroma_stride + 1;
     uint8_t *dst = mem;
+
+    if (mem == NULL)
+        return NULL;
 
     for (int row = 0; row < img_height; ++row) {
         int col = 0;
@@ -4390,7 +4482,7 @@ static void twp__vp8_init(twp__vp8_data *data)
         data->segment_id_tree_probs[i] = 255;
 }
 
-static uint8_t *twp__read_vp8(void *raw_bytes, int num_bytes, int *width, int *height, twp_format format, twp_flags flags)
+static uint8_t *twp__read_vp8(TWPCTXPARAM void *raw_bytes, int num_bytes, int *width, int *height, twp_format format, twp_flags flags)
 {
     uint8_t *result = NULL;
 
@@ -4398,7 +4490,7 @@ static uint8_t *twp__read_vp8(void *raw_bytes, int num_bytes, int *width, int *h
     twp__vp8_init(&data);
 
     if (!twp__read_vp8_header(&data, (uint8_t *)raw_bytes, num_bytes)) goto end;
-    if (!twp__read_yuv_data(&data, format)) goto end;
+    if (!twp__read_yuv_data(TWPCTX &data, format)) goto end;
 
     if (!(flags & twp_FLAG_SKIP_LOOP_FILTER))
         twp__do_loop_filtering(&data);
@@ -4411,20 +4503,20 @@ static uint8_t *twp__read_vp8(void *raw_bytes, int num_bytes, int *width, int *h
         goto end;
     }
 
-    result = twp_yuv_to_rgb(data.plane_y, data.plane_u, data.plane_v, data.width,
+    result = twp_yuv_to_rgb(TWPCTX data.plane_y, data.plane_u, data.plane_v, data.width,
                             data.height, data.luma_stride, data.chroma_stride,
                             format == twp_FORMAT_RGBA);
 
 end:;
 
     if (format != twp_FORMAT_YUV && format != twp_FORMAT_YUVA)
-        free(data.plane_y);
-    free(data.mb_infos);
+        twp_free(TWPCTX data.plane_y);
+    twp_free(TWPCTX data.mb_infos);
 
     return result;
 }
 
-static int twp__read_alpha(void *data, int data_len, int width, int height, unsigned char *pix, int yuva)
+static int twp__read_alpha(TWPCTXPARAM void *data, int data_len, int width, int height, unsigned char *pix, int yuva)
 {
     unsigned char *u8data = (unsigned char *)data;
 
@@ -4446,7 +4538,7 @@ static int twp__read_alpha(void *data, int data_len, int width, int height, unsi
         src_pixsize = 1;
         src = u8data + 1;
     } else {
-        buf = twp__read_vp8l(u8data + 1, data_len-1, &width, &height, twp_FORMAT_RGBA, 1);
+        buf = twp__read_vp8l(TWPCTX u8data + 1, data_len-1, &width, &height, twp_FORMAT_RGBA, 1);
         if (!buf)
             return 0;
         src_pixsize = 4;
@@ -4505,7 +4597,7 @@ static int twp__read_alpha(void *data, int data_len, int width, int height, unsi
         }
     }
 
-    free(buf);
+    twp_free(TWPCTX buf);
     return 1;
 }
 
@@ -4565,7 +4657,7 @@ static int twp__read_chunks(unsigned char *u8data, int data_len, twp__chunk_tabl
     return 1;
 }
 
-twp__STORAGE unsigned char *twp_read_from_memory(void *data, int data_len, int *width, int *height, twp_format format, twp_flags flags)
+twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM void *data, int data_len, int *width, int *height, twp_format format, twp_flags flags)
 {
     unsigned char *u8data = (unsigned char *)data;
 
@@ -4583,15 +4675,15 @@ twp__STORAGE unsigned char *twp_read_from_memory(void *data, int data_len, int *
 
     unsigned char *result = NULL;
     if (chunks.VP8L.data)
-        result = twp__read_vp8l(chunks.VP8L.data, chunks.VP8L.size, width, height, format, 0);
+        result = twp__read_vp8l(TWPCTX chunks.VP8L.data, chunks.VP8L.size, width, height, format, 0);
     else if (chunks.VP8.data)
-        result = twp__read_vp8(chunks.VP8.data, chunks.VP8.size, width, height, format, flags);
+        result = twp__read_vp8(TWPCTX chunks.VP8.data, chunks.VP8.size, width, height, format, flags);
     else
         twp__assert(0);
 
     if (chunks.ALPH.data && (format == twp_FORMAT_RGBA || format == twp_FORMAT_YUVA)) {
-        if (!twp__read_alpha(chunks.ALPH.data, chunks.ALPH.size, *width, *height, result, format == twp_FORMAT_YUVA)) {
-            free(result);
+        if (!twp__read_alpha(TWPCTX chunks.ALPH.data, chunks.ALPH.size, *width, *height, result, format == twp_FORMAT_YUVA)) {
+            twp_free(TWPCTX result);
             return NULL;
         }
     }
@@ -4628,6 +4720,8 @@ twp__STORAGE void twp_unpack_yuv(unsigned char *ptr, int width, int height,
     if (a) *a = ptr + y_bufsize + uv_bufsize*2;
 }
 
+#ifndef twp_NOFILEIO
+
 #ifdef _WIN32
 #ifdef __cplusplus
 extern "C"
@@ -4653,7 +4747,7 @@ static FILE *twp__fopen(const char *file_path)
 #endif
 }
 
-static unsigned char *twp__read_entire_file(const char *file_path, int *size)
+static unsigned char *twp__read_entire_file(TWPCTXPARAM const char *file_path, int *size)
 {
     FILE *f = twp__fopen(file_path);
     if (!f) return NULL;
@@ -4661,12 +4755,15 @@ static unsigned char *twp__read_entire_file(const char *file_path, int *size)
     fseek(f, 0, SEEK_END);
     *size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    void *mem = malloc(*size);
-    fread(mem, 1, *size, f);
+    void *mem = twp_malloc(TWPCTX *size);
+    if (mem != NULL)
+        fread(mem, 1, *size, f);
     fclose(f);
 
     return (unsigned char *)mem;
 }
+
+#endif
 
 twp__STORAGE int twp_get_info_from_memory(void *data, int data_len, int *width, int *height, int *lossless, int *alpha)
 {
@@ -4712,6 +4809,8 @@ twp__STORAGE int twp_get_info_from_memory(void *data, int data_len, int *width, 
     return 1;
 }
 
+#ifndef twp_NOFILEIO
+
 twp__STORAGE int twp_get_info(const char *file_path, int *width, int *height, int *lossless, int *alpha)
 {
     int ok = 0;
@@ -4746,14 +4845,16 @@ end:
     return ok;
 }
 
-twp__STORAGE unsigned char *twp_read(const char *file_path, int *width, int *height, twp_format format, twp_flags flags)
+twp__STORAGE unsigned char *twp_read(TWPCTXPARAM const char *file_path, int *width, int *height, twp_format format, twp_flags flags)
 {
     int size = 0;
-    unsigned char *data = twp__read_entire_file(file_path, &size);
+    unsigned char *data = twp__read_entire_file(TWPCTX file_path, &size);
     if (!data) return NULL;
-    unsigned char *result = twp_read_from_memory(data, size, width, height, format, flags);
-    free(data);
+    unsigned char *result = twp_read_from_memory(TWPCTX data, size, width, height, format, flags);
+    twp_free(TWPCTX data);
     return result;
 }
+
+#endif
 
 #endif
