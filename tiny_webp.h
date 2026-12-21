@@ -99,15 +99,15 @@
 
   --------
 
-    unsigned char *twp_read_from_memory(void *data, int data_len, int *width, int *height,
+    unsigned char *twp_read_from_memory(const void *data, size_t data_len, int *width, int *height,
                                         twp_format format, twp_flags flags)
 
   The same as twp_read(), except it reads from memory instead.
 
   --------
 
-    void twp_unpack_yuv(unsigned char *ptr, int width, int height,
-                        unsigned char **y, unsigned char **u, unsigned char **v, unsigned char **a,
+    void twp_unpack_yuv(const unsigned char *ptr, int width, int height,
+                        const unsigned char **y, const unsigned char **u, const unsigned char **v, const unsigned char **a,
                         int *luma_stride, int *chroma_stride, int *alpha_stride)
 
   If you loaded an image and requested either YUV or YUVA as the format, you must call this
@@ -131,7 +131,7 @@
 
   --------
 
-    int twp_get_info_from_memory(void *data, int data_len,
+    int twp_get_info_from_memory(const void *data, size_t data_len,
                                  int *width, int *height, int *lossless, int *alpha)
 
   The same as twp_get_info(), except it reads from memory instead.
@@ -243,6 +243,8 @@
     #endif
 #endif
 
+#include <stddef.h> // For size_t
+
 #ifdef twp_CTX
 typedef struct twp_ctx
 {
@@ -268,14 +270,14 @@ typedef enum {
     twp_FORMAT_YUVA
 } twp_format;
 
-twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM void *data, int data_len, int *width,
+twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM const void *data, size_t data_len, int *width,
                                     int *height, twp_format format, twp_flags flags);
 
-twp__STORAGE void twp_unpack_yuv(unsigned char *ptr, int width, int height,
-                    unsigned char **y, unsigned char **u, unsigned char **v, unsigned char **a,
+twp__STORAGE void twp_unpack_yuv(const unsigned char *ptr, int width, int height,
+                    const unsigned char **y, const unsigned char **u, const unsigned char **v, const unsigned char **a,
                     int *luma_stride, int *chroma_stride, int *alpha_stride);
 
-twp__STORAGE int twp_get_info_from_memory(void *data, int data_len, int *width,
+twp__STORAGE int twp_get_info_from_memory(const void *data, size_t data_len, int *width,
                                           int *height, int *lossless, int *alpha);
 
 #ifndef twp_NOFILEIO
@@ -1489,7 +1491,7 @@ static int twp__read_vp8l_header(twp__bit_reader *reader, int *width, int *heigh
     return 1;
 }
 
-static unsigned char *twp__read_vp8l(TWPCTXPARAM void *data, int data_len, int *width, int *height, twp_format format, int is_vp8_alpha)
+static unsigned char *twp__read_vp8l(TWPCTXPARAM void *data, size_t data_len, int *width, int *height, twp_format format, int is_vp8_alpha)
 {
     if (format == twp_FORMAT_YUV || format == twp_FORMAT_YUVA)
         return NULL;
@@ -1593,8 +1595,8 @@ twp__INLINE twp__arith_dec_type twp__ARITH_DEC_READ_HELPER(uint8_t *buf)
 
 typedef struct {
     uint8_t *data;
-    int data_len;
-    int data_at;
+    size_t data_len;
+    size_t data_at;
     twp__arith_dec_type value;
     twp__arith_dec_type range;
     int num_bits;
@@ -2333,7 +2335,7 @@ typedef struct {
 
 #define twp__UNCOMPRESSED_VP8_HEADER_SIZE 10
 
-static void twp__init_arith_decoder(twp__arith_dec *dec, uint8_t *data, int data_len)
+static void twp__init_arith_decoder(twp__arith_dec *dec, uint8_t *data, size_t data_len)
 {
     twp__assert(data_len >= 1);
 
@@ -4516,7 +4518,11 @@ end:;
     return result;
 }
 
-static int twp__read_alpha(TWPCTXPARAM void *data, int data_len, int width, int height, unsigned char *pix, int yuva)
+static void twp_unpack_yuv_unconst(unsigned char *ptr, int width, int height,
+                    unsigned char **y, unsigned char **u, unsigned char **v, unsigned char **a,
+                    int *luma_stride, int *chroma_stride, int *alpha_stride);
+
+static int twp__read_alpha(TWPCTXPARAM void *data, size_t data_len, int width, int height, unsigned char *pix, int yuva)
 {
     unsigned char *u8data = (unsigned char *)data;
 
@@ -4532,7 +4538,7 @@ static int twp__read_alpha(TWPCTXPARAM void *data, int data_len, int width, int 
     unsigned char *buf;
     unsigned char *src;
     if (compression == 0) {
-        if (data_len-1 != width*height)
+        if (data_len-1 != width * (size_t)height)
             return 0;
         buf = NULL;
         src_pixsize = 1;
@@ -4553,7 +4559,7 @@ static int twp__read_alpha(TWPCTXPARAM void *data, int data_len, int width, int 
     int dst_stride;
     unsigned char *dst;
     if (yuva) {
-        twp_unpack_yuv(pix, width, height, NULL, NULL, NULL, &dst, NULL, NULL, &dst_stride);
+        twp_unpack_yuv_unconst(pix, width, height, NULL, NULL, NULL, &dst, NULL, NULL, &dst_stride);
         dst_pixsize = 1;
     } else {
         dst_stride = width * 4;
@@ -4591,7 +4597,8 @@ static int twp__read_alpha(TWPCTXPARAM void *data, int data_len, int width, int 
                 default: pred = 0; twp__assert(0); break;
             }
 
-            *dst = (uint8_t)(*src + pred);
+            /* Nasty cast away of const here, but it's safe */
+            *(unsigned char *)dst = (uint8_t)(*src + pred);
             dst += dst_pixsize;
             src += src_pixsize;
         }
@@ -4601,7 +4608,7 @@ static int twp__read_alpha(TWPCTXPARAM void *data, int data_len, int width, int 
     return 1;
 }
 
-static int twp__read_chunks(unsigned char *u8data, int data_len, twp__chunk_table *table)
+static int twp__read_chunks(unsigned char *u8data, size_t data_len, twp__chunk_table *table)
 {
     // the spec says chunks should be in a specific order, but we don't really care,
     // so we don't bother checking
@@ -4657,7 +4664,7 @@ static int twp__read_chunks(unsigned char *u8data, int data_len, twp__chunk_tabl
     return 1;
 }
 
-twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM void *data, int data_len, int *width, int *height, twp_format format, twp_flags flags)
+twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM const void *data, size_t data_len, int *width, int *height, twp_format format, twp_flags flags)
 {
     unsigned char *u8data = (unsigned char *)data;
 
@@ -4667,7 +4674,7 @@ twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM void *data, int dat
 
     uint32_t hdr_file_size = (uint32_t)u8data[4] | ((uint32_t)u8data[5] << 8) | ((uint32_t)u8data[6] << 16) | ((uint32_t)u8data[7] << 24);
     if ((uint64_t)hdr_file_size+8 > INT32_MAX) return NULL; // not supported, we use ints everywhere
-    if ((int)hdr_file_size+8 > data_len) return NULL; // the spec says we "may" parse files that have useless trailing bytes, so we do > insted of !=
+    if ((size_t)hdr_file_size+8 > data_len) return NULL; // the spec says we "may" parse files that have useless trailing bytes, so we do > insted of !=
 
     twp__chunk_table chunks;
     if (!twp__read_chunks(u8data, data_len, &chunks))
@@ -4691,14 +4698,14 @@ twp__STORAGE unsigned char *twp_read_from_memory(TWPCTXPARAM void *data, int dat
     if (format == twp_FORMAT_YUVA && chunks.VP8.data && !chunks.ALPH.data) {
         // fill with 255 in case we want yuva but didn't have an alpha channel
         unsigned char *a;
-        twp_unpack_yuv(result, *width, *height, NULL, NULL, NULL, &a, NULL, NULL, NULL);
-        memset(a, 255, *width * *height);
+        twp_unpack_yuv_unconst(result, *width, *height, NULL, NULL, NULL, &a, NULL, NULL, NULL);
+        memset((unsigned char *)a, 255, *width * *height);
     }
 
     return result;
 }
 
-twp__STORAGE void twp_unpack_yuv(unsigned char *ptr, int width, int height,
+static void twp_unpack_yuv_unconst(unsigned char *ptr, int width, int height,
                     unsigned char **y, unsigned char **u, unsigned char **v, unsigned char **a,
                     int *luma_stride, int *chroma_stride, int *alpha_stride)
 {
@@ -4718,6 +4725,16 @@ twp__STORAGE void twp_unpack_yuv(unsigned char *ptr, int width, int height,
     if (u) *u = ptr + y_bufsize + chroma_stride_ + 1;
     if (v) *v = ptr + y_bufsize + uv_bufsize + chroma_stride_ + 1;
     if (a) *a = ptr + y_bufsize + uv_bufsize*2;
+}
+
+twp__STORAGE void twp_unpack_yuv(const unsigned char *ptr, int width, int height,
+                    const unsigned char **y, const unsigned char **u, const unsigned char **v, const unsigned char **a,
+                    int *luma_stride, int *chroma_stride, int *alpha_stride)
+{
+    // Cast away the consts here to get around C's limitations.
+    twp_unpack_yuv_unconst((unsigned char *)ptr, width, height,
+                           (unsigned char **)y, (unsigned char **)u, (unsigned char **)v, (unsigned char **)a,
+                           luma_stride, chroma_stride, alpha_stride);
 }
 
 #ifndef twp_NOFILEIO
@@ -4747,7 +4764,7 @@ static FILE *twp__fopen(const char *file_path)
 #endif
 }
 
-static unsigned char *twp__read_entire_file(TWPCTXPARAM const char *file_path, int *size)
+static unsigned char *twp__read_entire_file(TWPCTXPARAM const char *file_path, size_t *size)
 {
     FILE *f = twp__fopen(file_path);
     if (!f) return NULL;
@@ -4765,7 +4782,7 @@ static unsigned char *twp__read_entire_file(TWPCTXPARAM const char *file_path, i
 
 #endif
 
-twp__STORAGE int twp_get_info_from_memory(void *data, int data_len, int *width, int *height, int *lossless, int *alpha)
+twp__STORAGE int twp_get_info_from_memory(const void *data, size_t data_len, int *width, int *height, int *lossless, int *alpha)
 {
     if (data_len < 16)
         return 0;
@@ -4847,7 +4864,7 @@ end:
 
 twp__STORAGE unsigned char *twp_read(TWPCTXPARAM const char *file_path, int *width, int *height, twp_format format, twp_flags flags)
 {
-    int size = 0;
+    size_t size = 0;
     unsigned char *data = twp__read_entire_file(TWPCTX file_path, &size);
     if (!data) return NULL;
     unsigned char *result = twp_read_from_memory(TWPCTX data, size, width, height, format, flags);
